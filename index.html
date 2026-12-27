@@ -197,12 +197,9 @@ bundle exec rake minimap2:build
 <p>Run tests.</p>
 <pre class="code ruby"><code class="ruby"><span class='id identifier rubyid_bundle'>bundle</span> <span class='id identifier rubyid_exec'>exec</span> <span class='id identifier rubyid_rake'>rake</span> <span class='id identifier rubyid_test'>test</span>
 </code></pre>
-<p>Release a Gem.</p>
-<pre class="code ruby"><code class="ruby">bundle exec rake minimap2:cleanall
-bundle exec rake build
-ls -l pkg # Check the size of the Gem.
-bundle exec rake release
-</code></pre>
+<p>To release a gem, push a <code>v&lt;version&gt;</code> tag that matches <code>lib/minimap2/version.rb</code>.
+The <strong>Release gem</strong> workflow checks the source gem on Linux and Windows before publishing it through RubyGems Trusted Publishing.
+To publish an existing tag, run the workflow from the default branch with that tag as its input.</p>
 </details>
 <p>ruby-minimap2 is a library under development and there are many points to be improved.</p>
 <p>Please feel free to report <a href="https://github.com/kojix2/ruby-minimap2/issues">bugs</a> and <a href="https://github.com/kojix2/ruby-minimap2/pulls">pull requests</a>!</p>
@@ -214,7 +211,7 @@ If you need commit rights to ruby-minimap2 repository or want to get admin right
 <p>I would like to thank Heng Li for making Minimap2, and all the readers who read the README to the end.</p></div></div>
 
       <div id="footer">
-  Generated on Sun Dec 27 10:32:16 2026 by
+  Generated on Sun Dec 27 10:42:03 2026 by
   <a href="https://yardoc.org" title="Yay! A Ruby Documentation Tool" target="_parent">yard</a>
   0.9.49 (ruby-4.1.0).
 </div>
