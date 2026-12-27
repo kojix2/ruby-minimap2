@@ -5,11 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
+#ifdef RUBY_MINIMAP2_TESTING
+#include <stdatomic.h>
+#endif
 
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -51,16 +56,58 @@ static VALUE cAligner;
 static VALUE cAlignment;
 static VALUE cFastxReader;
 static VALUE eMinimap2Error;
-static VALUE execute_mutex;
-
 #ifdef RUBY_MINIMAP2_TESTING
-static size_t live_indexes = 0;
-static size_t live_fastx_readers = 0;
-static size_t live_pair_buffers = 0;
+static _Atomic size_t live_indexes;
+static _Atomic size_t live_fastx_readers;
+static _Atomic size_t live_pair_buffers;
 #endif
 
 static ID id_new;
 static ID id_sort_by;
+static ID initialize_keywords[18];
+static ID align_keywords[6];
+
+/* Indexing and mapping read minimap2's process-wide settings. The embedded
+ * CLI and verbose= write them. Acquire these locks without the Ruby GVL. */
+#ifdef _WIN32
+static SRWLOCK minimap_state_lock = SRWLOCK_INIT;
+static void lock_minimap_state_for_read(void) { AcquireSRWLockShared(&minimap_state_lock); }
+static void unlock_minimap_state_for_read(void) { ReleaseSRWLockShared(&minimap_state_lock); }
+static void lock_minimap_state_for_write(void) { AcquireSRWLockExclusive(&minimap_state_lock); }
+static void unlock_minimap_state_for_write(void) { ReleaseSRWLockExclusive(&minimap_state_lock); }
+#else
+static pthread_rwlock_t minimap_state_lock = PTHREAD_RWLOCK_INITIALIZER;
+static void lock_minimap_state_for_read(void) { pthread_rwlock_rdlock(&minimap_state_lock); }
+static void unlock_minimap_state_for_read(void) { pthread_rwlock_unlock(&minimap_state_lock); }
+static void lock_minimap_state_for_write(void) { pthread_rwlock_wrlock(&minimap_state_lock); }
+static void unlock_minimap_state_for_write(void) { pthread_rwlock_unlock(&minimap_state_lock); }
+
+static void reset_minimap_state_after_fork(void)
+{
+    /* The parent's lock can still contain waiters that no longer exist in the child. */
+    minimap_state_lock = (pthread_rwlock_t)PTHREAD_RWLOCK_INITIALIZER;
+}
+#endif
+
+typedef struct {
+    void (*work)(void *);
+    void *argument;
+} minimap_read_job_t;
+
+static void *run_minimap_read(void *argument)
+{
+    minimap_read_job_t *job = argument;
+    lock_minimap_state_for_read();
+    job->work(job->argument);
+    unlock_minimap_state_for_read();
+    return NULL;
+}
+
+static void call_minimap_read(void (*work)(void *), void *argument, rb_unblock_function_t *unblock)
+{
+    minimap_read_job_t job = {work, argument};
+    rb_thread_call_without_gvl(run_minimap_read, &job, unblock, NULL);
+}
 
 static void aligner_release_indexes(rb_mm2_aligner_t *aligner)
 {
@@ -132,7 +179,10 @@ static void aligner_add_index(rb_mm2_aligner_t *aligner, mm_idx_t *index)
     if (aligner->index_count == aligner->index_capacity) {
         size_t capacity = aligner->index_capacity == 0 ? 4 : aligner->index_capacity * 2;
         mm_idx_t **indexes = realloc(aligner->indexes, capacity * sizeof(*indexes));
-        if (!indexes) rb_memerror();
+        if (!indexes) {
+            mm_idx_destroy(index);
+            rb_memerror();
+        }
         aligner->indexes = indexes;
         aligner->index_capacity = capacity;
     }
@@ -156,21 +206,24 @@ typedef struct {
     const char *path;
     const char *output_path;
     mm_idxopt_t options;
+    mm_mapopt_t map_options;
     int threads;
     mm_idx_t **indexes;
     size_t count;
     size_t capacity;
+    uint64_t sequence_count;
+    int sequence_data_missing;
     int open_failed;
     int allocation_failed;
 } index_file_job_t;
 
-static void *load_indexes_without_gvl(void *argument)
+static void load_indexes_without_gvl(void *argument)
 {
     index_file_job_t *job = argument;
     mm_idx_reader_t *reader = mm_idx_reader_open(job->path, &job->options, job->output_path);
     if (!reader) {
         job->open_failed = 1;
-        return NULL;
+        return;
     }
     for (;;) {
         mm_idx_t *index = mm_idx_reader_read(reader, job->threads);
@@ -188,49 +241,56 @@ static void *load_indexes_without_gvl(void *argument)
             job->capacity = capacity;
         }
         job->indexes[job->count++] = index;
+        job->sequence_count += index->n_seq;
+        if (index->flag & MM_I_NO_SEQ) job->sequence_data_missing = 1;
     }
     mm_idx_reader_close(reader);
-    return NULL;
+    if (!job->allocation_failed && !job->sequence_data_missing && job->sequence_count > 0)
+        mm_mapopt_update(&job->map_options, job->indexes[0]);
+}
+
+static VALUE load_indexes(VALUE argument)
+{
+    call_minimap_read(load_indexes_without_gvl, (void *)(uintptr_t)argument, NULL);
+    return Qnil;
 }
 
 typedef struct {
     const char *sequence;
     mm_idxopt_t options;
+    mm_mapopt_t map_options;
     mm_idx_t *index;
 } index_sequence_job_t;
 
-static void *build_sequence_index_without_gvl(void *argument)
+static void build_sequence_index_without_gvl(void *argument)
 {
     index_sequence_job_t *job = argument;
     const char *name = "N/A";
     job->index = mm_idx_str(job->options.w, job->options.k, job->options.flag & 1,
                             job->options.bucket_bits, 1, &job->sequence, &name);
-    if (job->index) mm_idx_index_name(job->index);
-    return NULL;
+    if (job->index) {
+        mm_idx_index_name(job->index);
+        mm_mapopt_update(&job->map_options, job->index);
+    }
+}
+
+static VALUE build_sequence_index(VALUE argument)
+{
+    call_minimap_read(build_sequence_index_without_gvl, (void *)(uintptr_t)argument, RUBY_UBF_IO);
+    return Qnil;
 }
 
 static VALUE aligner_initialize(int argc, VALUE *argv, VALUE self)
 {
-    static ID keywords[18];
     VALUE path = Qnil, options = Qnil, values[18];
     VALUE preset, seq, fn_idx_out, scoring;
     rb_mm2_aligner_t *aligner = get_aligner(self);
     const char *preset_ptr = NULL;
     int result;
 
-    if (!keywords[0]) {
-        const char *names[] = {
-            "seq", "preset", "k", "w", "min_cnt", "min_chain_score", "min_dp_score",
-            "bw", "bw_long", "best_n", "n_threads", "fn_idx_out", "max_frag_len",
-            "extra_flags", "scoring", "sc_ambi", "max_chain_skip", "batch_size"
-        };
-        int i;
-        for (i = 0; i < 18; ++i) keywords[i] = rb_intern(names[i]);
-    }
-
     rb_scan_args(argc, argv, "01:", &path, &options);
     for (int i = 0; i < 18; ++i) values[i] = Qundef;
-    if (!NIL_P(options)) rb_get_kwargs(options, keywords, 0, 18, values);
+    if (!NIL_P(options)) rb_get_kwargs(options, initialize_keywords, 0, 18, values);
 
     seq = values[0];
     preset = values[1];
@@ -295,16 +355,17 @@ static VALUE aligner_initialize(int argc, VALUE *argv, VALUE self)
         char *path_copy;
         char *output_copy = NULL;
         int threads = keyword_given(values[10]) ? keyword_int(values[10]) : 3;
+        int state = 0;
 
         if (!RTEST(rb_funcall(rb_cFile, rb_intern("file?"), 1, path_string)))
             rb_raise(eMinimap2Error, "Cannot open index file: %s", StringValueCStr(path_string));
-        path_copy = strdup(StringValueCStr(path_string));
-
         if (keyword_given(seq)) rb_warn("Since fn_idx_in is specified, the seq argument will be ignored.");
-        if (keyword_given(fn_idx_out)) {
+        if (keyword_given(fn_idx_out))
             fn_idx_out = rb_get_path(fn_idx_out);
-            output_copy = strdup(StringValueCStr(fn_idx_out));
-        }
+        StringValueCStr(path_string);
+        if (keyword_given(fn_idx_out)) StringValueCStr(fn_idx_out);
+        path_copy = strdup(RSTRING_PTR(path_string));
+        if (keyword_given(fn_idx_out)) output_copy = strdup(RSTRING_PTR(fn_idx_out));
         if (!path_copy || (keyword_given(fn_idx_out) && !output_copy)) {
             free(path_copy);
             free(output_copy);
@@ -314,26 +375,18 @@ static VALUE aligner_initialize(int argc, VALUE *argv, VALUE self)
         job.path = path_copy;
         job.output_path = output_copy;
         job.options = aligner->idx_opt;
+        job.map_options = aligner->map_opt;
         job.threads = threads;
-        rb_thread_call_without_gvl(load_indexes_without_gvl, &job, NULL, NULL);
+        rb_protect(load_indexes, (VALUE)(uintptr_t)&job, &state);
         free(path_copy);
         free(output_copy);
-        if (job.allocation_failed) {
+        if (state || job.allocation_failed || job.open_failed || job.sequence_count == 0 || job.sequence_data_missing) {
             for (size_t i = 0; i < job.count; ++i) mm_idx_destroy(job.indexes[i]);
             free(job.indexes);
-            rb_memerror();
-        }
-        if (job.open_failed) rb_raise(eMinimap2Error, "Cannot open: %s", StringValueCStr(path_string));
-        uint64_t sequence_count = 0;
-        int sequence_data_missing = 0;
-        for (size_t i = 0; i < job.count; ++i) sequence_count += job.indexes[i]->n_seq;
-        for (size_t i = 0; i < job.count; ++i) {
-            if (job.indexes[i]->flag & MM_I_NO_SEQ) sequence_data_missing = 1;
-        }
-        if (job.count == 0 || sequence_count == 0 || sequence_data_missing) {
-            for (size_t i = 0; i < job.count; ++i) mm_idx_destroy(job.indexes[i]);
-            free(job.indexes);
-            if (sequence_data_missing)
+            if (state) rb_jump_tag(state);
+            if (job.allocation_failed) rb_memerror();
+            if (job.open_failed) rb_raise(eMinimap2Error, "Cannot open: %s", StringValueCStr(path_string));
+            if (job.sequence_data_missing)
                 rb_raise(eMinimap2Error, "Index does not contain sequence data: %s", StringValueCStr(path_string));
             rb_raise(eMinimap2Error, "Failed to read index parts from: %s", StringValueCStr(path_string));
         }
@@ -343,12 +396,13 @@ static VALUE aligner_initialize(int argc, VALUE *argv, VALUE self)
 #ifdef RUBY_MINIMAP2_TESTING
         live_indexes += job.count;
 #endif
-        mm_mapopt_update(&aligner->map_opt, aligner->indexes[0]);
+        aligner->map_opt = job.map_options;
         RB_GC_GUARD(path_string);
         RB_GC_GUARD(fn_idx_out);
     } else if (keyword_given(seq)) {
         VALUE sequence = StringValue(seq);
         index_sequence_job_t job;
+        int state = 0;
         char *sequence_copy = malloc((size_t)RSTRING_LEN(sequence) + 1);
         if (!sequence_copy) rb_memerror();
         memcpy(sequence_copy, RSTRING_PTR(sequence), (size_t)RSTRING_LEN(sequence));
@@ -356,11 +410,16 @@ static VALUE aligner_initialize(int argc, VALUE *argv, VALUE self)
         memset(&job, 0, sizeof(job));
         job.sequence = sequence_copy;
         job.options = aligner->idx_opt;
-        rb_thread_call_without_gvl(build_sequence_index_without_gvl, &job, RUBY_UBF_IO, NULL);
+        job.map_options = aligner->map_opt;
+        rb_protect(build_sequence_index, (VALUE)(uintptr_t)&job, &state);
         free(sequence_copy);
+        if (state) {
+            if (job.index) mm_idx_destroy(job.index);
+            rb_jump_tag(state);
+        }
         if (!job.index) rb_raise(eMinimap2Error, "Failed to build index from sequence");
         aligner_add_index(aligner, job.index);
-        mm_mapopt_update(&aligner->map_opt, job.index);
+        aligner->map_opt = job.map_options;
         aligner->map_opt.mid_occ = 1000;
         RB_GC_GUARD(sequence);
     }
@@ -524,18 +583,26 @@ typedef struct {
     const char *seq1;
     const char *seq2;
     mm_mapopt_t options;
-    mm_tbuf_t *buffer;
+    int64_t flags;
+    mm_tbuf_t **buffer;
     mm_reg1_t *regs;
     int n_regs;
     int failed;
 } map_job_t;
 
-static void *map_without_gvl(void *argument)
+static void map_without_gvl(void *argument)
 {
     map_job_t *job = argument;
+    mm_mapopt_update(&job->options, job->index);
+    job->options.flag |= job->flags;
+    if (!*job->buffer) *job->buffer = mm_tbuf_init();
+    if (!*job->buffer) {
+        job->failed = 1;
+        return;
+    }
     if (!job->seq2) {
         job->regs = mm_map(job->index, (int)strlen(job->seq1), job->seq1,
-                           &job->n_regs, job->buffer, &job->options, job->name);
+                           &job->n_regs, *job->buffer, &job->options, job->name);
     } else {
         int lengths[2], counts[2] = {0, 0};
         mm_reg1_t *parts[2] = {NULL, NULL};
@@ -544,7 +611,7 @@ static void *map_without_gvl(void *argument)
         int i;
         if (!mate) {
             job->failed = 1;
-            return NULL;
+            return;
         }
 #ifdef RUBY_MINIMAP2_TESTING
         ++live_pair_buffers;
@@ -561,7 +628,7 @@ static void *map_without_gvl(void *argument)
         if (lengths[1] & 1)
             mate[lengths[1] / 2] = (char)seq_comp_table[(uint8_t)mate[lengths[1] / 2]];
         mm_map_frag(job->index, 2, lengths, sequences, counts, parts,
-                    job->buffer, &job->options, job->name);
+                    *job->buffer, &job->options, job->name);
         free(mate);
 #ifdef RUBY_MINIMAP2_TESTING
         --live_pair_buffers;
@@ -576,7 +643,7 @@ static void *map_without_gvl(void *argument)
                 free(parts[0]);
                 free(parts[1]);
                 job->failed = 1;
-                return NULL;
+                return;
             }
             parts[0] = combined;
             if (counts[1] > 0) memcpy(parts[0] + counts[0], parts[1], sizeof(mm_reg1_t) * (size_t)counts[1]);
@@ -584,7 +651,6 @@ static void *map_without_gvl(void *argument)
         free(parts[1]);
         job->regs = parts[0];
     }
-    return NULL;
 }
 
 typedef struct {
@@ -630,7 +696,7 @@ static VALUE convert_regs(VALUE argument)
     convert_ctx_t *ctx = (convert_ctx_t *)(uintptr_t)argument;
     map_job_t *job = ctx->job;
     int i;
-    void *km = mm_tbuf_get_km(job->buffer);
+    void *km = mm_tbuf_get_km(*job->buffer);
     for (i = 0; i < job->n_regs; ++i) {
         mm_reg1_t *reg = &job->regs[i];
         if (!reg->p) {
@@ -695,6 +761,15 @@ static VALUE cleanup_regs(VALUE argument)
     return Qnil;
 }
 
+static VALUE map_and_convert(VALUE argument)
+{
+    convert_ctx_t *ctx = (convert_ctx_t *)(uintptr_t)argument;
+    call_minimap_read(map_without_gvl, ctx->job, RUBY_UBF_IO);
+    if (ctx->job->failed) rb_memerror();
+    if (!ctx->job->regs || ctx->job->n_regs <= 0) return Qnil;
+    return convert_regs(argument);
+}
+
 static VALUE sort_key(VALUE entry, VALUE ignored, int argc, const VALUE *argv, VALUE blockarg)
 {
     VALUE key = rb_ary_new_capa(6);
@@ -746,17 +821,10 @@ static VALUE align_body(VALUE argument)
         job.seq1 = seq1;
         job.seq2 = seq2;
         job.options = args->aligner->map_opt;
-        mm_mapopt_update(&job.options, job.index);
-        job.options.flag |= MM_F_CIGAR;
+        job.flags = MM_F_CIGAR;
         if (args->has_max_frag_len) job.options.max_frag_len = args->max_frag_len;
-        if (args->has_extra_flags) job.options.flag |= args->extra_flags;
-        job.buffer = args->buffer;
-        rb_thread_call_without_gvl(map_without_gvl, &job, RUBY_UBF_IO, NULL);
-        if (job.failed) rb_memerror();
-        if (!job.regs || job.n_regs <= 0) {
-            free(job.regs);
-            continue;
-        }
+        if (args->has_extra_flags) job.flags |= args->extra_flags;
+        job.buffer = &args->buffer;
         memset(&convert, 0, sizeof(convert));
         convert.job = &job;
         convert.entries = entries;
@@ -767,7 +835,7 @@ static VALUE align_body(VALUE argument)
         convert.want_ds = args->want_ds;
         convert.want_md = args->want_md;
         convert.ordinal = &ordinal;
-        rb_ensure(convert_regs, (VALUE)(uintptr_t)&convert, cleanup_regs, (VALUE)(uintptr_t)&convert);
+        rb_ensure(map_and_convert, (VALUE)(uintptr_t)&convert, cleanup_regs, (VALUE)(uintptr_t)&convert);
     }
 
     if (args->aligner->map_opt.best_n > 0 && RARRAY_LEN(entries) > args->aligner->map_opt.best_n) {
@@ -808,11 +876,6 @@ static VALUE align_locked(VALUE argument)
         align_cleanup(argument);
         rb_memerror();
     }
-    args->buffer = mm_tbuf_init();
-    if (!args->buffer) {
-        align_cleanup(argument);
-        rb_memerror();
-    }
     return rb_ensure(align_body, argument, align_cleanup, argument);
 }
 
@@ -824,17 +887,12 @@ static VALUE align_synchronized(VALUE argument)
 
 static VALUE aligner_align(int argc, VALUE *argv, VALUE self)
 {
-    static ID keywords[6];
     VALUE seq1, seq2 = Qnil, options = Qnil, values[6];
     align_args_t args;
     rb_mm2_aligner_t *aligner = get_aligner(self);
-    if (!keywords[0]) {
-        const char *names[] = {"name", "cs", "ds", "md", "max_frag_len", "extra_flags"};
-        for (int i = 0; i < 6; ++i) keywords[i] = rb_intern(names[i]);
-    }
     rb_scan_args(argc, argv, "11:", &seq1, &seq2, &options);
     for (int i = 0; i < 6; ++i) values[i] = Qundef;
-    if (!NIL_P(options)) rb_get_kwargs(options, keywords, 0, 6, values);
+    if (!NIL_P(options)) rb_get_kwargs(options, align_keywords, 0, 6, values);
     seq1 = StringValue(seq1);
     if (!NIL_P(seq2)) seq2 = StringValue(seq2);
     memset(&args, 0, sizeof(args));
@@ -998,21 +1056,38 @@ static VALUE native_revcomp(VALUE module, VALUE sequence)
     return output;
 }
 
+static void read_verbose(void *argument)
+{
+    *(int *)argument = mm_verbose;
+}
+
 static VALUE native_verbose(VALUE module)
 {
+    int level;
     (void)module;
-    return INT2NUM(mm_verbose);
+    call_minimap_read(read_verbose, &level, NULL);
+    return INT2NUM(level);
+}
+
+static void *write_verbose(void *argument)
+{
+    lock_minimap_state_for_write();
+    mm_verbose = *(int *)argument;
+    unlock_minimap_state_for_write();
+    return NULL;
 }
 
 static VALUE native_set_verbose(VALUE module, VALUE value)
 {
+    int level = NUM2INT(value);
     (void)module;
-    mm_verbose = NUM2INT(value);
+    rb_thread_call_without_gvl(write_verbose, &level, NULL, NULL);
     return value;
 }
 
 typedef struct {
     int argc;
+    const VALUE *ruby_argv;
     char **argv;
     int result;
     int allocated;
@@ -1021,26 +1096,33 @@ typedef struct {
 static void *execute_without_gvl(void *argument)
 {
     execute_job_t *job = argument;
-    job->result = mm2_embedded_main(job->argc, job->argv);
-    return NULL;
-}
-
-static VALUE native_execute_locked(VALUE argument)
-{
-    execute_job_t *job = (execute_job_t *)(uintptr_t)argument;
+    lock_minimap_state_for_write();
     int old_verbose = mm_verbose;
     int old_debug = mm_dbg_flag;
     double old_timer = mm_realtime0;
-    rb_thread_call_without_gvl(execute_without_gvl, job, RUBY_UBF_IO, NULL);
+    job->result = mm2_embedded_main(job->argc, job->argv);
     mm_verbose = old_verbose;
     mm_dbg_flag = old_debug;
     mm_realtime0 = old_timer;
-    return INT2NUM(job->result);
+    unlock_minimap_state_for_write();
+    return NULL;
 }
 
-static VALUE native_execute_synchronized(VALUE argument)
+static VALUE native_execute_body(VALUE argument)
 {
-    return rb_mutex_synchronize(execute_mutex, native_execute_locked, argument);
+    execute_job_t *job = (execute_job_t *)(uintptr_t)argument;
+    job->argv[0] = strdup("minimap2");
+    if (!job->argv[0]) rb_memerror();
+    job->allocated = 1;
+    for (int i = 1; i < job->argc; ++i) {
+        VALUE string = rb_obj_as_string(job->ruby_argv[i - 1]);
+        job->argv[i] = strdup(StringValueCStr(string));
+        if (!job->argv[i]) rb_memerror();
+        ++job->allocated;
+    }
+    job->argv[job->argc] = NULL;
+    rb_thread_call_without_gvl(execute_without_gvl, job, RUBY_UBF_IO, NULL);
+    return INT2NUM(job->result);
 }
 
 static VALUE native_execute_cleanup(VALUE argument)
@@ -1056,31 +1138,13 @@ static VALUE native_execute_cleanup(VALUE argument)
 static VALUE native_execute(int argc, VALUE *argv, VALUE module)
 {
     execute_job_t job;
-    VALUE result;
-    int i;
     (void)module;
     job.argc = argc + 1;
+    job.ruby_argv = argv;
     job.allocated = 0;
     job.argv = ALLOC_N(char *, (size_t)job.argc + 1);
-    job.argv[0] = strdup("minimap2");
-    if (!job.argv[0]) {
-        xfree(job.argv);
-        rb_memerror();
-    }
-    job.allocated = 1;
-    for (i = 0; i < argc; ++i) {
-        VALUE string = rb_obj_as_string(argv[i]);
-        job.argv[i + 1] = strdup(StringValueCStr(string));
-        if (!job.argv[i + 1]) {
-            native_execute_cleanup((VALUE)(uintptr_t)&job);
-            rb_memerror();
-        }
-        ++job.allocated;
-    }
-    job.argv[job.argc] = NULL;
-    result = rb_ensure(native_execute_synchronized, (VALUE)(uintptr_t)&job,
-                       native_execute_cleanup, (VALUE)(uintptr_t)&job);
-    return result;
+    return rb_ensure(native_execute_body, (VALUE)(uintptr_t)&job,
+                     native_execute_cleanup, (VALUE)(uintptr_t)&job);
 }
 
 #ifdef RUBY_MINIMAP2_TESTING
@@ -1097,6 +1161,22 @@ static VALUE native_resource_counts(VALUE module)
 
 void Init_minimap2_ext(void)
 {
+    static const char *const initialize_names[] = {
+        "seq", "preset", "k", "w", "min_cnt", "min_chain_score", "min_dp_score",
+        "bw", "bw_long", "best_n", "n_threads", "fn_idx_out", "max_frag_len",
+        "extra_flags", "scoring", "sc_ambi", "max_chain_skip", "batch_size"
+    };
+    static const char *const align_names[] = {"name", "cs", "ds", "md", "max_frag_len", "extra_flags"};
+#ifndef _WIN32
+    if (pthread_atfork(lock_minimap_state_for_write, unlock_minimap_state_for_write,
+                       reset_minimap_state_after_fork) != 0)
+        rb_raise(rb_eRuntimeError, "Could not register minimap2 fork handlers");
+#endif
+    for (size_t i = 0; i < sizeof(initialize_names) / sizeof(*initialize_names); ++i)
+        initialize_keywords[i] = rb_intern(initialize_names[i]);
+    for (size_t i = 0; i < sizeof(align_names) / sizeof(*align_names); ++i)
+        align_keywords[i] = rb_intern(align_names[i]);
+    rb_ext_ractor_safe(true);
     mm_realtime0 = realtime();
     id_new = rb_intern("new");
     id_sort_by = rb_intern("sort_by");
@@ -1122,8 +1202,6 @@ void Init_minimap2_ext(void)
     rb_define_method(cFastxReader, "next_record", fastx_next, 1);
     rb_define_method(cFastxReader, "close", fastx_close, 0);
 
-    execute_mutex = rb_mutex_new();
-    rb_global_variable(&execute_mutex);
     rb_define_singleton_method(mNative, "revcomp", native_revcomp, 1);
     rb_define_singleton_method(mNative, "verbose", native_verbose, 0);
     rb_define_singleton_method(mNative, "verbose=", native_set_verbose, 1);

@@ -2,5 +2,5 @@
 
 module Minimap2
   # <binding major>.<minimap2 major>.<minimap2 minor>.<binding patch>
-  VERSION = "1.2.31.0"
+  VERSION = "1.2.31.1"
 end

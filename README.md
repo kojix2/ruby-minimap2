@@ -132,6 +132,8 @@ pp hits
 - API is based on [Mappy](https://github.com/lh3/minimap2/tree/master/python), the official Python binding for Minimap2.
 - `Aligner#map` has been changed to `align`, because `map` means iterator in Ruby.
 - Calls on the same Aligner are thread-safe and serialized. Different Aligner instances can run concurrently.
+- Require `minimap2` in the main Ractor, then create an Aligner in each worker Ractor. Give workers reference paths or sequences and return Ruby results such as `aligner.align(query).map(&:to_h)`. Each Aligner owns its native index.
+- Native mapping and index operations release the GVL. `Minimap2.execute` and `Minimap2.verbose=` take exclusive access to the process-wide Minimap2 settings while they run.
 - Multipart indexes are supported, but primary alignments and mapping quality are calculated independently for each part.
 - Sequence data uses ASCII-8BIT. Names read from an index use UTF-8.
 - See [documentation](https://kojix2.github.io/ruby-minimap2/) for details.

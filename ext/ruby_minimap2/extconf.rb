@@ -20,6 +20,32 @@ FileUtils.rm_rf(build_dir)
 FileUtils.mkdir_p(build_dir)
 FileUtils.cp_r(Dir.glob(File.join(source_dir, "*")), build_dir)
 
+# Multiple mapping workers can reach the x86 dispatcher's lazy CPU cache.
+dispatch_file = File.join(build_dir, "ksw2_dispatch.c")
+dispatch = File.binread(dispatch_file)
+cache_declaration = "static int ksw_simd = -1;"
+cache_lookup = "if (ksw_simd < 0) ksw_simd = x86_simd();"
+abort "unexpected minimap2 SIMD dispatcher" unless dispatch.include?(cache_declaration) && dispatch.scan(cache_lookup).size == 3
+
+dispatch.sub!(cache_declaration, <<~C.chomp)
+  #include <stdatomic.h>
+  static atomic_int ksw_simd = -1;
+  static int x86_simd(void);
+
+  static int cached_x86_simd(void)
+  {
+      int simd = atomic_load_explicit(&ksw_simd, memory_order_relaxed);
+      if (simd < 0) {
+          simd = x86_simd();
+          atomic_store_explicit(&ksw_simd, simd, memory_order_relaxed);
+      }
+      return simd;
+  }
+C
+dispatch.gsub!(cache_lookup, "int simd = cached_x86_simd();")
+dispatch.gsub!("ksw_simd & SIMD_", "simd & SIMD_")
+File.binwrite(dispatch_file, dispatch)
+
 host_cpu = RbConfig::CONFIG.fetch("host_cpu")
 cflags = %w[-O2 -fPIC]
 cflags.concat(Shellwords.split(RbConfig::CONFIG["ARCH_FLAG"].to_s))

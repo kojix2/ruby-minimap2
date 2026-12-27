@@ -5,6 +5,7 @@ module Minimap2
   #
   # Calls on the same Aligner are thread-safe and serialized. Different Aligner
   # instances can map concurrently.
+  # Create a separate Aligner inside each Ractor that uses it.
   #
   # @!method initialize(path = nil, seq: nil, preset: nil, k: nil, w: nil, min_cnt: nil, min_chain_score: nil, min_dp_score: nil, bw: nil, bw_long: nil, best_n: nil, n_threads: 3, fn_idx_out: nil, max_frag_len: nil, extra_flags: nil, scoring: nil, sc_ambi: nil, max_chain_skip: nil, batch_size: nil)
   #   Creates an aligner from a FASTA/FASTQ/index file or one in-memory sequence.

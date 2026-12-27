@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ["ubuntu", "macos", "windows"]
-        ruby: ["3.3", "3.4", "4.0"]
+        ruby: ["3.3", "3.4", "4.0", "4.1"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,4 +28,9 @@ jobs:
           GEM_PATH: ${{ runner.temp }}/ruby minimap2 gems
         run: |
           gem install --local pkg/minimap2-*.gem --no-document
-          ruby -r minimap2 -e 'puts Minimap2::VERSION'
+          ruby -r minimap2 -e '
+            worker = Ractor.new { Minimap2::Aligner.new(seq: "ACGT" * 100).index? }
+            indexed = worker.respond_to?(:value) ? worker.value : worker.take
+            abort "Could not build an index in a Ractor" unless indexed
+            puts Minimap2::VERSION
+          '
