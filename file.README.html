@@ -6,7 +6,7 @@
 <title>
   File: README
   
-    &mdash; Documentation by YARD 0.9.45
+    &mdash; Documentation by YARD 0.9.49
   
 </title>
 
@@ -173,6 +173,8 @@ bundle exec rake install
 <li>API is based on <a href="https://github.com/lh3/minimap2/tree/master/python">Mappy</a>, the official Python binding for Minimap2.</li>
 <li><code>Aligner#map</code> has been changed to <code>align</code>, because <code>map</code> means iterator in Ruby.</li>
 <li>Calls on the same Aligner are thread-safe and serialized. Different Aligner instances can run concurrently.</li>
+<li>Require <code>minimap2</code> in the main Ractor, then create an Aligner in each worker Ractor. Give workers reference paths or sequences and return Ruby results such as <code>aligner.align(query).map(&amp;:to_h)</code>. Each Aligner owns its native index.</li>
+<li>Native mapping and index operations release the GVL. <code>Minimap2.execute</code> and <code>Minimap2.verbose=</code> take exclusive access to the process-wide Minimap2 settings while they run.</li>
 <li>Multipart indexes are supported, but primary alignments and mapping quality are calculated independently for each part.</li>
 <li>Sequence data uses ASCII-8BIT. Names read from an index use UTF-8.</li>
 <li>See <a href="https://kojix2.github.io/ruby-minimap2/">documentation</a> for details.</li>
@@ -212,9 +214,9 @@ If you need commit rights to ruby-minimap2 repository or want to get admin right
 <p>I would like to thank Heng Li for making Minimap2, and all the readers who read the README to the end.</p></div></div>
 
       <div id="footer">
-  Generated on Wed Aug 19 09:37:28 2026 by
+  Generated on Sun Dec 27 10:29:01 2026 by
   <a href="https://yardoc.org" title="Yay! A Ruby Documentation Tool" target="_parent">yard</a>
-  0.9.45 (ruby-4.0.6).
+  0.9.49 (ruby-4.1.0).
 </div>
 
     </div>

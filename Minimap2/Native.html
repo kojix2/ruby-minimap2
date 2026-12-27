@@ -6,7 +6,7 @@
 <title>
   Module: Minimap2::Native
   
-    &mdash; Documentation by YARD 0.9.45
+    &mdash; Documentation by YARD 0.9.49
   
 </title>
 
@@ -246,67 +246,31 @@
       <pre class="lines">
 
 
-1056
-1057
-1058
-1059
-1060
-1061
-1062
-1063
-1064
-1065
-1066
-1067
-1068
-1069
-1070
-1071
-1072
-1073
-1074
-1075
-1076
-1077
-1078
-1079
-1080
-1081
-1082
-1083
-1084</pre>
+1138
+1139
+1140
+1141
+1142
+1143
+1144
+1145
+1146
+1147
+1148</pre>
     </td>
     <td>
-      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1056</span>
+      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1138</span>
 
 static VALUE native_execute(int argc, VALUE *argv, VALUE module)
 {
     execute_job_t job;
-    VALUE result;
-    int i;
     (void)module;
     job.argc = argc + 1;
+    job.ruby_argv = argv;
     job.allocated = 0;
     job.argv = ALLOC_N(char *, (size_t)job.argc + 1);
-    job.argv[0] = strdup(&quot;minimap2&quot;);
-    if (!job.argv[0]) {
-        xfree(job.argv);
-        rb_memerror();
-    }
-    job.allocated = 1;
-    for (i = 0; i &lt; argc; ++i) {
-        VALUE string = rb_obj_as_string(argv[i]);
-        job.argv[i + 1] = strdup(StringValueCStr(string));
-        if (!job.argv[i + 1]) {
-            native_execute_cleanup((VALUE)(uintptr_t)&amp;job);
-            rb_memerror();
-        }
-        ++job.allocated;
-    }
-    job.argv[job.argc] = NULL;
-    result = rb_ensure(native_execute_synchronized, (VALUE)(uintptr_t)&amp;job,
-                       native_execute_cleanup, (VALUE)(uintptr_t)&amp;job);
-    return result;
+    return rb_ensure(native_execute_body, (VALUE)(uintptr_t)&amp;job,
+                     native_execute_cleanup, (VALUE)(uintptr_t)&amp;job);
 }</pre>
     </td>
   </tr>
@@ -328,18 +292,18 @@ static VALUE native_execute(int argc, VALUE *argv, VALUE module)
       <pre class="lines">
 
 
-1087
-1088
-1089
-1090
-1091
-1092
-1093
-1094
-1095</pre>
+1151
+1152
+1153
+1154
+1155
+1156
+1157
+1158
+1159</pre>
     </td>
     <td>
-      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1087</span>
+      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1151</span>
 
 static VALUE native_resource_counts(VALUE module)
 {
@@ -370,20 +334,20 @@ static VALUE native_resource_counts(VALUE module)
       <pre class="lines">
 
 
-989
-990
-991
-992
-993
-994
-995
-996
-997
-998
-999</pre>
+1047
+1048
+1049
+1050
+1051
+1052
+1053
+1054
+1055
+1056
+1057</pre>
     </td>
     <td>
-      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 989</span>
+      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1047</span>
 
 static VALUE native_revcomp(VALUE module, VALUE sequence)
 {
@@ -416,19 +380,23 @@ static VALUE native_revcomp(VALUE module, VALUE sequence)
       <pre class="lines">
 
 
-1001
-1002
-1003
-1004
-1005</pre>
+1064
+1065
+1066
+1067
+1068
+1069
+1070</pre>
     </td>
     <td>
-      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1001</span>
+      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1064</span>
 
 static VALUE native_verbose(VALUE module)
 {
+    int level;
     (void)module;
-    return INT2NUM(mm_verbose);
+    call_minimap_read(read_verbose, &amp;level, NULL);
+    return INT2NUM(level);
 }</pre>
     </td>
   </tr>
@@ -450,20 +418,22 @@ static VALUE native_verbose(VALUE module)
       <pre class="lines">
 
 
-1007
-1008
-1009
-1010
-1011
-1012</pre>
+1080
+1081
+1082
+1083
+1084
+1085
+1086</pre>
     </td>
     <td>
-      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1007</span>
+      <pre class="code"><span class="info file"># File 'ext/ruby_minimap2/ruby_minimap2.c', line 1080</span>
 
 static VALUE native_set_verbose(VALUE module, VALUE value)
 {
+    int level = NUM2INT(value);
     (void)module;
-    mm_verbose = NUM2INT(value);
+    rb_thread_call_without_gvl(write_verbose, &amp;level, NULL, NULL);
     return value;
 }</pre>
     </td>
@@ -476,9 +446,9 @@ static VALUE native_set_verbose(VALUE module, VALUE value)
 </div>
 
       <div id="footer">
-  Generated on Wed Aug 19 09:37:28 2026 by
+  Generated on Sun Dec 27 10:29:01 2026 by
   <a href="https://yardoc.org" title="Yay! A Ruby Documentation Tool" target="_parent">yard</a>
-  0.9.45 (ruby-4.0.6).
+  0.9.49 (ruby-4.1.0).
 </div>
 
     </div>
