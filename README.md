@@ -167,14 +167,9 @@ Run tests.
 bundle exec rake test
 ```
 
-Release a Gem.
-
-```
-bundle exec rake minimap2:cleanall
-bundle exec rake build
-ls -l pkg # Check the size of the Gem.
-bundle exec rake release
-```
+To release a gem, push a `v<version>` tag that matches `lib/minimap2/version.rb`.
+The **Release gem** workflow checks the source gem on Linux and Windows before publishing it through RubyGems Trusted Publishing.
+To publish an existing tag, run the workflow from the default branch with that tag as its input.
 
 </details>
 

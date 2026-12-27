@@ -1,0 +1,104 @@
+name: Release gem
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build source gem
+    if: github.event_name == 'push' || (github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag
+        id: release
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ "$RELEASE_TAG" != v* ]] || ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+            echo 'Expected a v-prefixed release tag.' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', steps.release.outputs.tag) }}
+          submodules: true
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.1'
+      - name: Build gem in strict mode
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          mkdir -p pkg
+          gem build --strict minimap2.gemspec --output pkg/minimap2.gem
+          ruby -rrubygems/package -e '
+            spec = Gem::Package.new(ARGV.fetch(0)).spec
+            abort "Release tag must match minimap2 #{spec.version}" unless
+              spec.name == "minimap2" && ENV.fetch("RELEASE_TAG") == "v#{spec.version}"
+          ' pkg/minimap2.gem
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source-gem
+          path: pkg/minimap2.gem
+          if-no-files-found: error
+
+  check:
+    name: Clean install on ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.1'
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-gem
+          path: pkg
+      - name: Install the gem and create an index in a Ractor
+        shell: bash
+        env:
+          GEM_HOME: ${{ runner.temp }}/minimap2 release gems
+          GEM_PATH: ${{ runner.temp }}/minimap2 release gems
+        run: |
+          gem install --local --no-document pkg/minimap2.gem
+          ruby -r minimap2 -e '
+            worker = Ractor.new { Minimap2::Aligner.new(seq: "ACGT" * 100).index? }
+            abort "Could not build an index in a Ractor" unless worker.value
+            puts Minimap2::VERSION
+          '
+
+  publish:
+    name: Publish to RubyGems.org
+    needs: [build, check]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.1'
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-gem
+          path: pkg
+      - uses: rubygems/configure-rubygems-credentials@v2.2.0
+      - name: Publish verified gem
+        run: gem push --host https://rubygems.org pkg/minimap2.gem
