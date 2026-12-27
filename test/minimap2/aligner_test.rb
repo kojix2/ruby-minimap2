@@ -10,11 +10,6 @@ class AlignerTest < Minitest::Test
     @a = MM2::Aligner.new(fa_path)
   end
 
-  def abandon_aligner
-    MM2::Aligner.new(seq: "ACGT" * 100)
-    nil
-  end
-
   def test_initialize
     assert_instance_of MM2::Aligner, @a
     assert @a.index?
@@ -41,17 +36,24 @@ class AlignerTest < Minitest::Test
   end
 
   def test_index_is_released_by_finalizer
-    GC.start(full_mark: true, immediate_sweep: true)
-    baseline = MM2::Native.resource_counts[:indexes]
-    abandon_aligner
-    assert_equal baseline + 1, MM2::Native.resource_counts[:indexes]
+    require "open3"
+    script = <<~'RUBY'
+      require "minimap2"
 
-    10.times do
-      GC.start(full_mark: true, immediate_sweep: true)
-      break if MM2::Native.resource_counts[:indexes] == baseline
-    end
+      def abandon_aligner
+        aligner = Minimap2::Aligner.new(seq: "ACGT" * 100)
+        abort "Expected one live index" unless aligner.index? && Minimap2::Native.resource_counts[:indexes] == 1
+      end
 
-    assert_equal baseline, MM2::Native.resource_counts[:indexes]
+      abandon_aligner
+      10.times do
+        GC.start(full_mark: true, immediate_sweep: true)
+        break if Minimap2::Native.resource_counts[:indexes].zero?
+      end
+      abort "The index was not finalized" unless Minimap2::Native.resource_counts[:indexes].zero?
+    RUBY
+    stdout, stderr, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), "-e", script)
+    assert status.success?, stdout + stderr
   end
 
   def test_free_index_does_not_release_index_twice
